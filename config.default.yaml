@@ -1,0 +1,220 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+description: "3-agent trading floor (Analyst / Dealer / Floor Broker) — Analyst picks the tradeable universe, Dealer decides BUY/HOLD/SELL, Floor Broker executes on Alpaca."
+
+llm:
+  base_url: "http://192.168.1.200:11434/v1"  # DGX_HOST_IP — Ollama systemd service on DGX (not in k3s)
+  model: "qwen3.6:35b-a3b"                   # see docs/models.md for model choice + Ollama-vs-vLLM decision
+  temperature: 0.1
+  request_timeout_s: 120   # per-request wall-clock ceiling for Ollama calls; a hung generation
+                           # fails fast instead of stacking behind the 10-min poll cycle
+
+langsmith:
+  enabled: true
+  project: "multi-agent-ai-trader"   # requires LANGCHAIN_API_KEY in the mlabs-api-keys secret
+  sampling_rate: 0.5   # caps Dealer's poll-driven trace volume under the free Developer plan's 5k traces/month limit
+
+slack:
+  enabled: true   # requires SLACK_WEBHOOK_URL2 in the mlabs-api-keys secret; posts to #miramar-trading-floor
+
+floor_broker:
+  base_url: "http://floor-broker.multi-agent-ai-trader.svc.cluster.local:8000"
+
+# The one live paper account the whole floor trades on -- every order (stocks, crypto, options
+# alike) routes here, and the EOD recap + README P/L badges report this account only. key_env/
+# secret_env name the env vars its credentials are read from (see src/common/alpaca_client.py).
+# Changing them repoints a running pod at a different paper account with no rebuild/redeploy --
+# config.yaml is polled fresh every 60s (src/common/config.py) -- as long as that account's
+# credentials already exist under those env var names in the mlabs-api-keys k8s Secret (a pod
+# restart is still needed the first time a new named pair is added to the Secret, since env var
+# values are fixed at pod start; only which pair is *active* is live-switchable).
+# ALPACA_PAPER_API_KEY2/ALPACA_PAPER_API_SECRET2 are pre-wired as the switch target for the Alpaca
+# competition's dedicated $100k Level-3 account: add its credentials to the k8s Secret under those
+# names (+ one pod restart), then point key_env/secret_env below at them to move the floor.
+alpaca:
+  live:
+    key_env: "ALPACA_PAPER_API_KEY"
+    secret_env: "ALPACA_PAPER_API_SECRET"
+
+trading:
+  slP: 0.98
+  tpP: 1.05
+  pollsecs: 600
+  buffer: 15
+  market_override: false
+  stocks:
+    enabled: true         # set false to pause Analyst/Dealer handling of equities entirely
+  crypto:
+    enabled: true         # crypto merge/trading verified live (BTC/USD test buy + Analyst crypto picks)
+  crypto_taapi_exchange: "binance"   # TAAPI venue used for indicator requests on crypto symbols
+
+ohlcv_enrichment:
+  enabled: false            # /revert-strategy baseline disables Stage 2 Dealer OHLCV enrichment
+  timeframes: ["5m", "1h", "1d"]
+  bar_count: 60
+  realized_vol_window: 20
+  atr_period: 14
+  distance_window: 20
+
+# Written/updated by /configure-strategy (skills/configure-strategy/SKILL.md); reverted to
+# baseline by /revert-strategy. Enforced directly by src/floor_broker/execution.py -- see that
+# module's buy()/check_pending_fills()/check_crypto_stops() for exactly which fields are live.
+strategy:
+  daily_profit_target_usd: 1000   # blocks new BUYs once today's equity gain reaches this
+  daily_loss_limit_usd: 500       # blocks new BUYs once today's equity loss reaches this
+  halt_behavior: block_new_buys   # only this is enforced; flatten_positions is recorded intent only
+  crypto_slP: 0.98                # synthetic stop-loss, as a fraction of crypto fill price
+  crypto_tpP: 1.03                # synthetic take-profit, as a fraction of crypto fill price
+  position_sizing: flat_budget    # baseline uses the Analyst-authorized budget as-is; "risk_based"
+                                  # is also live (execution.py's _risk_based_budget_cap()) and caps
+                                  # the budget so a stopped-out BUY loses at most risk_per_trade_usd
+  risk_per_trade_usd: null        # per-trade risk cap; null under flat_budget. Consumed by
+                                  # _risk_based_budget_cap() (stocks) and option qty sizing
+                                  # (dealer/graph.py: qty = risk_per_trade_usd // (premium * 100))
+  max_concurrent_positions: 10    # enforced in execution.py's buy() and buy_option() -- new
+                                  # (non-top-up) BUYs are skipped once open positions reach this count
+  min_confidence: 0.6             # Dealer BUY confidence gate (src/dealer/graph.py); 0.0 disables it
+  min_win_rate: 0.30             # trailing TP/SL win-rate floor below which new BUYs pause
+  win_rate_min_sample: 5          # completed exits required before the win-rate throttle evaluates
+  win_rate_throttle:
+    enabled: true
+  win_rate_throttle_scope: symbol
+  symbol_stop_cooldown:
+    enabled: true
+  symbol_stop_cooldown_days: 1
+  max_symbol_stop_losses: 1
+  dealer_memory:
+    enabled: true
+  symbol_memory_days: 2
+  symbol_memory_limit: 8
+  max_bid_ask_spread_pct: 0.03
+
+options_trading:
+  enabled: false            # top-level feature gate
+  dte_min: 14
+  dte_max: 45
+  dte_force_close: 3        # force-close regardless of P&L once DTE drops to/below this
+  target_delta_min: 0.30
+  target_delta_max: 0.60
+  min_open_interest: 100
+  min_volume: 10
+  options_slP: 0.50         # synthetic stop-loss, fraction of entry premium
+  options_tpP: 1.75         # synthetic take-profit, fraction of entry premium
+  max_notional_usd: 2000    # hard cap on a single option order's live-quoted notional (qty * mid-price * 100); re-quoted against the market at BUY time, not the LLM-claimed premium (20x strategy.risk_per_trade_usd's default of 100)
+
+eod_flatten:
+  enabled: false   # off by default -- opt-in "day trading mode"; when false poll_eod_flatten()
+                   # (src/floor_broker/main.py) short-circuits before touching the clock or Alpaca
+  minutes_before_close: 10
+  conditional: false   # when true, only flatten if aggregate open-stock unrealized P&L >= 0
+  max_days_held_loss: 5   # only consulted when conditional: true
+
+power_schedule:
+  enabled: true   # scale dealer/floor-broker to 0 outside the trading window; when false
+                   # src/power_scheduler/main.py exits immediately every tick
+  minutes_after_close: 60
+  minutes_before_open: 60
+  flatten_crypto_before_powerdown: true   # crypto's stop-loss is synthetic (Floor Broker poll
+                                           # loop) -- force-sell before floor-broker scales to 0
+  manage_ollama_model: true   # stop/preload llm.model in Ollama around the scale-down/up
+  flatten_options_before_powerdown: false  # operator escape hatch only -- options are already
+                                            # protected by dte_force_close + synthetic SL/TP
+
+earnings_blackout:
+  enabled: true    # drop screener candidates near their earnings date; requires FINNHUB_API_KEY
+  days_before: 2
+  days_after: 1
+
+macro_blackout:
+  enabled: true    # pause new BUY entries on scheduled macro-release days (SELL/HOLD unaffected).
+                   # Quad-witching days are auto-detected in code; `dates` is a hand-maintained
+                   # list of other releases (FOMC/CPI/NFP/PCE ...) -- left empty in the baseline
+                   # since it's time-sensitive, repopulate from federalreserve.gov / bls.gov /
+                   # bea.gov (see config.yaml for the format).
+  dates: []
+
+eod_report:
+  schedule: "30 13-16 * * *"   # informational copy of the CronJob's own spec.schedule — :30 past each hour
+                               # 13:00-16:00 America/New_York (spec.timeZone), daily; main.py sends once at
+                               # Alpaca's official close+30min, and runs every day so closed days get a
+                               # Slack notice, not silence
+
+analyst:
+  schedule: "55 8 * * *"      # informational copy of the CronJob's own spec.schedule — 08:55 America/New_York
+                               # daily (spec.timeZone), ~30min before the 9:30 ET open
+  midday_run:
+    enabled: true     # optional second Analyst run at ~12:30pm ET for intraday movers/news
+  midday_schedule: "30 12 * * *"   # informational copy of k8s/analyst-midday-cronjob-k3s.yaml's spec.schedule
+  news:
+    enabled: true           # Alpaca News API + Yahoo RSS headlines as an Analyst input
+  indicators:
+    enabled: true           # TAAPI technical indicator data as an Analyst input
+  track_record:
+    enabled: true           # Analyst's own recent pick history + Dealer/Floor Broker outcomes (read-only)
+  track_record_days: 5        # lookback window in calendar days; excludes today by construction
+  position_pnl:
+    enabled: true           # live unrealized P&L snapshot of open Alpaca positions as an Analyst input
+  max_universe_size: 10
+  default_budget: 5000
+  max_total_budget_usd: 50000  # cap on the sum of every pick's budget in one selection
+                                # (default = max_universe_size x default_budget)
+  screener_top_n: 20          # candidates pulled from Alpaca Screener before research/filtering
+  min_price_usd: 1.0          # screener candidates below this price are dropped (movers only -- see
+                               # sources.py; most-actives has no price field to filter on). Sub-$1
+                               # stocks can fail Floor Broker's SL/TP bracket math (see execution.py's
+                               # $0.02 floor/ceiling clamp in bracket_buy_with_SLTP)
+  max_abs_change_pct: 40.0
+  min_dollar_volume_usd: 1000000
+  excluded_symbol_suffixes: [".W", ".WS", "WS", "WT", "U"]
+  news_days: 2
+  yahoo_rss_url: "https://feeds.finance.yahoo.com/rss/2.0/headline"
+  indicator_fetch_limit: 15   # candidates (by |change_pct|) that get real TAAPI indicator data,
+                               # capped for TAAPI's 15s/request free-tier rate limit
+  large_cap_symbols: ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA", "JPM", "V", "JNJ",
+                       "WMT", "PG", "HD", "MA", "XOM"]
+                               # candidate pool for candidate_mix's large-cap bucket below, and always
+                               # gets real indicator data (fetch_indicators) regardless of the day's
+                               # movers ranking. Order doesn't matter, just needs enough names to
+                               # fill large_cap_pct's target count.
+  candidate_mix:
+    enabled: true              # feature gate: compose the stock+crypto candidate pool as a fixed
+                                # percentage mix (large-cap / crypto / today's screener movers)
+                                # instead of letting the day's movers ranking alone decide what the
+                                # LLM sees. false = fall back to today's screener+crypto-only
+                                # discovery. Config-only change, no redeploy needed.
+    pool_size: 20               # total size of the mixed candidate pool when enabled
+    large_cap_pct: 0.40         # fraction of pool_size drawn from large_cap_symbols
+    crypto_pct: 0.30            # fraction of pool_size drawn from crypto (screener movers + the
+                                 # fixed CRYPTO_WATCHLIST); silently redistributed to the other
+                                 # buckets when trading.crypto.enabled is false
+    screener_pct: 0.30          # fraction of pool_size drawn from today's screener movers/most-
+                                 # actives ("weird stocks"), excluding any symbol already in
+                                 # large_cap_symbols
+
+taapi:
+  min_request_interval_secs: 15   # matches the TAAPI Free plan's 1 request/15s cap; lower if you upgrade (Basic ~3s, Pro/Expert ~1s)
+
+backtest:
+  default_symbols: ["NVDA", "AAPL", "MSFT", "BTC/USD"]
+  lookback_days: 365
+  slippage_bps: 5   # basis points of slippage assumed on every simulated fill
+
+# Indicator catalog — unchanged shape from gpt-trader's config.json, TAAPI query params per indicator.
+indicators:
+  - name: rsi
+    properties: { interval: 1h, backtrack: 0, period: 14 }
+  - name: stochrsi
+    properties: { interval: 1h, backtrack: 0, kPeriod: 5, dPeriod: 3, rsiPeriod: 14, stochasticPeriod: 14 }
+  - name: vwap
+    properties: { interval: 1h, backtrack: 0, anchorPeriod: week }
+  - name: vosc
+    properties: { interval: 1h, backtrack: 0, short_period: 5, long_period: 10 }
+  - name: volume
+    properties: { interval: 1h, backtrack: 0 }
+  - name: bbands
+    properties: { interval: 1h, backtrack: 0, period: 20, stddev: 2 }
+  - name: macd
+    properties: { interval: 1h, backtrack: 0, optInFastPeriod: 12, optInSlowPeriod: 26, optInSignalPeriod: 9 }
+  - name: ema
+    properties: { interval: 1h, backtrack: 0, period: 30 }
+  - name: sma
+    properties: { interval: 1h, backtrack: 0, period: 30 }
